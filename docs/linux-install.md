@@ -4,38 +4,43 @@ You need systemd, `curl`, and root access.
 
 ## Do this
 
-1. Stop the regular Tailscale service so it does not compete for routes and
-   DNS:
+1. Disconnect the regular Tailscale client. It competes with tailmix for
+   routes and DNS, so tailmix does not work properly while it is connected:
 
    ```sh
-   sudo systemctl disable --now tailscaled
+   sudo tailscale down
    ```
+
+   It stays down after a reboot. To remove it completely instead, run
+   `sudo systemctl disable --now tailscaled`. The installer and
+   `tailmix status` warn while Tailscale is still running or connected.
 
 2. Download the stable-release installer, inspect it, then install and start
    the service:
 
    ```sh
-   curl -fLO https://github.com/maisem/tailmix/releases/latest/download/install.sh
+   curl -fLO https://tailmix.net/install.sh
    sudo sh install.sh
    ```
 
-3. Add a profile and log in:
+3. Log in to your first tailnet:
 
    ```sh
-   sudo tailmix profiles add work
-   sudo tailmix ts --profile work up
+   sudo tailmix ts login
    ```
 
-   Open the login link printed by the second command.
+   Open the login link it prints. tailmix creates a profile named `default`.
 
 4. Check it:
 
    ```sh
    tailmix status
-   tailmix ts --profile work status
+   tailmix ts status
    ```
 
-If `work` is listed and the second command shows the tailnet, you are done.
+If `default` is listed and the second command shows the tailnet, you are done.
+To connect another tailnet, run `sudo tailmix profiles add work` and then
+`sudo tailmix ts -p work login`.
 
 The installer enables `tailmixd` at boot and starts it immediately. It keeps
 state in `/var/lib/tailmix` and runtime sockets in `/run/tailmix`.

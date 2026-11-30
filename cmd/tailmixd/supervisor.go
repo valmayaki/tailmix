@@ -46,6 +46,9 @@ type daemonConfig struct {
 	Version      string
 	UpdateRoot   string
 	UpdateDelay  func(bool) time.Duration
+	// Interfaces lists host interfaces to detect another connected
+	// Tailscale client. Nil disables the check.
+	Interfaces func() ([]interfaceAddrs, error)
 }
 
 type managedProfile struct {
@@ -355,8 +358,10 @@ func (s *supervisor) startProfileLockedWithWireGuardTransition(configured state.
 	}
 	runtimeCtx, cancel := context.WithCancel(s.ctx)
 	rp := runtimeProfile{State: configured, AuthKeyEnv: authKeyEnv}
+	var profileTUN *tunmux.ChanTUN
 	if s.cfg.Mode == "tun" {
-		rp.Tun = tunmux.NewChanTUN("tailmix-" + dnsLabel(configured.ID))
+		profileTUN = tunmux.NewChanTUN("tailmix-" + dnsLabel(configured.ID))
+		rp.Tun = profileTUN
 	}
 	switch configured.Kind {
 	case "", state.ProfileKindTailscale:
@@ -404,7 +409,7 @@ func (s *supervisor) startProfileLockedWithWireGuardTransition(configured state.
 	managed := &managedProfile{runtime: rp, cancel: cancel}
 	s.runtimes[configured.ID] = managed
 	if s.mux != nil {
-		if err := s.mux.AddProfile(configured.ID, rp.Tun); err != nil {
+		if err := s.mux.AddProfile(configured.ID, profileTUN); err != nil {
 			delete(s.runtimes, configured.ID)
 			cancel()
 			_ = rp.Engine.Close()
@@ -529,7 +534,7 @@ func (s *supervisor) reconcileLocked() (err error) {
 			profiles = append(profiles, socksproxy.Profile{
 				ID:             status.ProfileID,
 				MagicDNSSuffix: status.MagicDNSSuffix,
-				Dialer:         managed.runtime.Engine,
+				Dialer:         tailmixprofile.SOCKSDialer{Engine: managed.runtime.Engine},
 			})
 		}
 		var subnetRoutes []socksproxy.SubnetRoute
@@ -701,6 +706,7 @@ func (s *supervisor) setExitNodePreferencesLocked(statuses []tailmixprofile.Stat
 func (s *supervisor) configureDNSLocked(cfg tailmixdns.LiveConfig) error {
 	nextForwarders := make([]*tailmixdns.Forwarder, 0, len(cfg.Routes))
 	var nextRewrites []dnsrewrite.Route
+	names := tailmixdns.NewMagicDNSNames(cfg.Domains, cfg.Records)
 	for i := range cfg.Routes {
 		if cfg.Routes[i].Rewrite {
 			resolver, err := s.dnsRewriteResolverLocked()
@@ -723,7 +729,7 @@ func (s *supervisor) configureDNSLocked(cfg tailmixdns.LiveConfig) error {
 				closeForwarders(nextForwarders)
 				return fmt.Errorf("profile %q does not expose its effective DNS resolver", s.nameForIDLocked(cfg.Routes[i].ProfileID))
 			}
-			forwarder, err := tailmixdns.StartProfileDNSForwarder(s.ctx, queryer)
+			forwarder, err := tailmixdns.StartProfileDNSForwarder(s.ctx, queryer, names)
 			if err != nil {
 				closeForwarders(nextForwarders)
 				return fmt.Errorf("start profile %q effective DNS forwarder: %w", s.nameForIDLocked(cfg.Routes[i].ProfileID), err)
@@ -740,7 +746,7 @@ func (s *supervisor) configureDNSLocked(cfg tailmixdns.LiveConfig) error {
 			closeForwarders(nextForwarders)
 			return fmt.Errorf("DNS route %q selected unavailable profile %q", cfg.Routes[i].Suffix, cfg.Routes[i].ProfileID)
 		}
-		forwarder, err := tailmixdns.StartForwarder(s.ctx, managed.runtime.Engine, cfg.Routes[i].Resolvers)
+		forwarder, err := tailmixdns.StartForwarder(s.ctx, managed.runtime.Engine, cfg.Routes[i].Resolvers, names)
 		if err != nil {
 			closeForwarders(nextForwarders)
 			return fmt.Errorf("start profile %q DNS forwarder: %w", s.nameForIDLocked(cfg.Routes[i].ProfileID), err)
@@ -754,7 +760,9 @@ func (s *supervisor) configureDNSLocked(cfg tailmixdns.LiveConfig) error {
 	}
 	old := s.dnsForwarders
 	s.dnsForwarders = nextForwarders
-	closeForwarders(old)
+	for _, forwarder := range old {
+		forwarder.Retire()
+	}
 	s.dnsRewriteRoutes = nextRewrites
 	s.updateDNSRewriteLocked()
 	return nil
@@ -886,7 +894,6 @@ func (s *supervisor) projectProfileLocked(configured state.Profile) controlapi.P
 		Name:               profileName(configured),
 		Kind:               kind,
 		StateDir:           configured.StateDir,
-		Hostname:           configured.Hostname,
 		Enabled:            !configured.Disabled && !configured.Removed,
 		Removed:            configured.Removed,
 		AcceptAllRoutes:    configured.AcceptAllRoutes,
@@ -1023,9 +1030,6 @@ func (s *supervisor) AddProfile(_ context.Context, request controlapi.AddProfile
 		}
 		existing.Removed = false
 		existing.Disabled = request.Disabled
-		if request.Hostname != "" {
-			existing.Hostname = request.Hostname
-		}
 		if err := s.store.Save(s.st); err != nil {
 			s.st = before
 			return controlapi.Profile{}, err
@@ -1045,14 +1049,6 @@ func (s *supervisor) AddProfile(_ context.Context, request controlapi.AddProfile
 	if err != nil {
 		return controlapi.Profile{}, err
 	}
-	hostname := strings.TrimSpace(request.Hostname)
-	if hostname == "" {
-		suffix, err := randomOpaque("", 5)
-		if err != nil {
-			return controlapi.Profile{}, err
-		}
-		hostname = "tailmix-" + suffix
-	}
 	stateDir := strings.TrimSpace(request.StateDir)
 	if stateDir == "" {
 		stateDir = defaultProfileStateDir(s.store.Path(), id)
@@ -1066,7 +1062,6 @@ func (s *supervisor) AddProfile(_ context.Context, request controlapi.AddProfile
 		Name:     request.Name,
 		Kind:     state.ProfileKindTailscale,
 		StateDir: stateDir,
-		Hostname: hostname,
 		Disabled: request.Disabled,
 	}
 	s.st.Profiles = append(s.st.Profiles, configured)
@@ -1120,13 +1115,6 @@ func (s *supervisor) PatchProfile(_ context.Context, name string, request contro
 		if renamedWireGuard != nil {
 			configured.WireGuard = renamedWireGuard
 		}
-	}
-	if request.Hostname != nil && configured.Kind != "" && configured.Kind != state.ProfileKindTailscale {
-		return controlapi.Profile{}, controlapi.NewError("invalid_request", "profile %q is not a Tailscale profile", name)
-	}
-	if request.Hostname != nil && configured.Hostname != strings.TrimSpace(*request.Hostname) {
-		configured.Hostname = strings.TrimSpace(*request.Hostname)
-		restart = true
 	}
 	if err := s.store.Save(s.st); err != nil {
 		s.st = before
