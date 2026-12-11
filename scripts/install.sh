@@ -26,6 +26,32 @@ while [ "$#" -gt 0 ]; do
 	esac
 done
 
+# launchctl bootout returns before launchd has removed the job, and a
+# bootstrap in that window fails with "Input/output error", leaving tailmixd
+# stopped. Wait for the old job to go, then retry bootstrap briefly.
+restart_launchd_service() {
+	label=$1 plist=$2
+	launchctl bootout "system/$label" 2>/dev/null || true
+	tries=0
+	while launchctl print "system/$label" >/dev/null 2>&1; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 50 ]; then
+			echo "timed out waiting for launchd to unload $label" >&2
+			return 1
+		fi
+		sleep 0.2
+	done
+	tries=0
+	until launchctl bootstrap system "$plist"; do
+		tries=$((tries + 1))
+		if [ "$tries" -ge 5 ]; then
+			echo "could not start $label; run: sudo launchctl bootstrap system '$plist'" >&2
+			return 1
+		fi
+		sleep 1
+	done
+}
+
 case $(uname -s) in
 Linux) os=linux; install_root=/usr/local/lib/tailmix; state_dir=/var/lib/tailmix ;;
 Darwin) os=darwin; install_root='/Library/Application Support/tailmix'; state_dir='/Library/Application Support/tailmix/state' ;;
@@ -120,8 +146,7 @@ else
 		"$tmp/unpack/service/io.github.maisem.tailmixd.plist.in" > "$plist"
 	chmod 0644 "$plist"
 	if [ "$start_service" -eq 1 ]; then
-		launchctl bootout system/io.github.maisem.tailmixd 2>/dev/null || true
-		launchctl bootstrap system "$plist"
+		restart_launchd_service io.github.maisem.tailmixd "$plist"
 	fi
 fi
 
