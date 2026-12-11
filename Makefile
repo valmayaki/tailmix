@@ -40,6 +40,7 @@ clean-linux-network:
 
 install-test:
 	./scripts/install_test.sh
+	./scripts/install_launchd_test.sh
 
 install:
 	@set -e; \
