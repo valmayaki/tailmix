@@ -162,14 +162,30 @@ func (e *TSNetEngine) WatchUpdates(ctx context.Context, notify func()) error {
 		if n.ErrMessage != nil {
 			return fmt.Errorf("backend: %s", *n.ErrMessage)
 		}
-		changed := n.InitialStatus != nil || n.Prefs != nil || n.SelfChange != nil || len(n.PeersChanged) != 0 || len(n.PeersRemoved) != 0
-		if n.State != nil && *n.State == ipn.Running {
-			changed = true
-		}
-		if changed {
+		if notifyChangesStatus(n) {
 			notify()
 		}
 	}
+}
+
+// notifyChangesStatus reports whether n may change what Status returns.
+func notifyChangesStatus(n ipn.Notify) bool {
+	changed := n.InitialStatus != nil || n.Prefs != nil || n.SelfChange != nil || len(n.PeersChanged) != 0 || len(n.PeersRemoved) != 0
+	if n.State != nil && *n.State == ipn.Running {
+		changed = true
+	}
+	// With NotifyPeerPatches, a peer going online or offline arrives only as
+	// a patch, never in PeersChanged. Status reports Online, and peers that
+	// came online after the first netmap must reach the DNS peer snapshot.
+	// Other patch fields (LastSeen, DERP home, endpoints) change nothing
+	// Status reports, so they do not trigger a reconcile.
+	for _, patch := range n.PeerChangedPatch {
+		if patch != nil && patch.Online != nil {
+			changed = true
+			break
+		}
+	}
+	return changed
 }
 
 func (e *TSNetEngine) Status(ctx context.Context) (Status, error) {

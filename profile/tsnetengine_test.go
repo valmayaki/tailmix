@@ -190,3 +190,31 @@ func TestTSNetEngineDNSContextBoundsSharedCapacity(t *testing.T) {
 		t.Fatalf("timed-out callers released active backend slots: %d", len(engine.dnsSlots))
 	}
 }
+
+func TestNotifyChangesStatusReactsToPeerOnlinePatches(t *testing.T) {
+	online, offline := true, false
+	running := ipn.Running
+	tests := []struct {
+		name string
+		n    ipn.Notify
+		want bool
+	}{
+		{name: "empty", n: ipn.Notify{}, want: false},
+		{name: "running", n: ipn.Notify{State: &running}, want: true},
+		{name: "peer added", n: ipn.Notify{PeersChanged: []*tailcfg.Node{{ID: 1}}}, want: true},
+		{name: "peer removed", n: ipn.Notify{PeersRemoved: []tailcfg.NodeID{1}}, want: true},
+		// A peer that comes online after the first netmap (as after a
+		// reboot) is reported only as a patch; missing it leaves the peer
+		// out of the DNS rewrite snapshot.
+		{name: "peer online patch", n: ipn.Notify{PeerChangedPatch: []*tailcfg.PeerChange{{NodeID: 1, Online: &online}}}, want: true},
+		{name: "peer offline patch", n: ipn.Notify{PeerChangedPatch: []*tailcfg.PeerChange{{NodeID: 1, Online: &offline}}}, want: true},
+		{name: "endpoint-only patch", n: ipn.Notify{PeerChangedPatch: []*tailcfg.PeerChange{{NodeID: 1, DERPRegion: 3}}}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := notifyChangesStatus(tt.n); got != tt.want {
+				t.Fatalf("notifyChangesStatus() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
